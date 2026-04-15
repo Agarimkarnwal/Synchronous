@@ -35,13 +35,13 @@ class HandTracker:
             min_tracking_confidence=tracking_confidence,
         )
         self.__mp_hands = HandLandmarker.create_from_options(options)
-        self.__last_landmarks_raw = None  # list of NormalizedLandmark
         self.__timestamp_ms = 0
+        self.__prev_landmarks = None
 
-    def find_landmarks(self, frame: np.ndarray) -> list[tuple[int, int]] | None:
+    def find_landmarks(self, frame: np.ndarray) -> tuple[list[tuple[int, int]] | None, dict[int, float]]:
         """
-        Detects hand landmarks after flipping frame horizontally (mirror mode).
-        Returns 21 landmark (x, y) pixel coordinates, or None if no hand found.
+        Detects hand landmarks and computes velocity (normalized pixels-per-frame).
+        Returns (landmarks, velocity_map).
         """
         cv2.flip(frame, 1, frame)  # in-place mirror
         rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
@@ -50,21 +50,26 @@ class HandTracker:
         self.__timestamp_ms += 33  # ~30 FPS synthetic timestamp
         result = self.__mp_hands.detect_for_video(mp_image, self.__timestamp_ms)
 
+        landmarks = None
+        velocity_map = {}
+
         if result.hand_landmarks:
-            self.__last_landmarks_raw = result.hand_landmarks[0]
             h, w = frame.shape[:2]
-            landmarks = [(int(lm.x * w), int(lm.y * h)) for lm in self.__last_landmarks_raw]
-            return landmarks
+            landmarks = [(int(lm.x * w), int(lm.y * h)) for lm in result.hand_landmarks[0]]
+            
+            # Compute velocities if we have previous context
+            if self.__prev_landmarks and len(self.__prev_landmarks) == len(landmarks):
+                for i in range(len(landmarks)):
+                    p1 = np.array(self.__prev_landmarks[i])
+                    p2 = np.array(landmarks[i])
+                    # Euclidean distance in pixels
+                    dist = np.linalg.norm(p2 - p1)
+                    # Normalize velocity: 0.0 (still) to 1.0 (very fast, ~50+ pixels/frame)
+                    # 50 pixels is a decent threshold for 'maximum glow'
+                    velocity_map[i] = min(1.0, dist / 50.0)
+            
+            self.__prev_landmarks = landmarks
+        else:
+            self.__prev_landmarks = None
 
-        self.__last_landmarks_raw = None
-        return None
-
-    def draw_landmarks(self, frame: np.ndarray, landmarks: list[tuple[int, int]]) -> np.ndarray:
-        """Draws hand skeleton manually using stored pixel landmarks."""
-        if not landmarks:
-            return frame
-        for (a, b) in self.HAND_CONNECTIONS:
-            cv2.line(frame, landmarks[a], landmarks[b], (0, 220, 120), 2)
-        for pt in landmarks:
-            cv2.circle(frame, pt, 4, (255, 255, 255), cv2.FILLED)
-        return frame
+        return landmarks, velocity_map
