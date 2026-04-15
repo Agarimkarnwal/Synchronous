@@ -17,7 +17,8 @@ class HandTracker:
     ]
 
     def __init__(self, max_hands: int = 1, detection_confidence: float = 0.85, tracking_confidence: float = 0.85):
-        """Initializes the MediaPipe HandLandmarker task with production-grade confidence gates."""
+        """Initializes the MediaPipe HandLandmarker task with optimized high-precision thresholds."""
+        # Locate model file relative to this script
         model_path = os.path.join(os.path.dirname(__file__), "hand_landmarker.task")
 
         BaseOptions = mp.tasks.BaseOptions
@@ -36,12 +37,15 @@ class HandTracker:
         self.__mp_hands = HandLandmarker.create_from_options(options)
         self.__timestamp_ms = 0
         self.__prev_landmarks = None
-        self.__smoothed_landmarks = None
-        self.__alpha = 0.65 # EMA Smoothing factor (Balancing jitter vs lag)
+        
+        # EMA Smoothing state
+        self.alpha = 0.65  # Smoothing factor (0 = infinite lag, 1 = no lag)
+        self.smoothed_landmarks = None
 
-    def find_landmarks(self, frame: np.ndarray) -> tuple[list[tuple[int, int]] | None, dict[int, float]]:
+    def find_landmarks(self, frame: np.ndarray) -> tuple[list[tuple[int, int]] | None, dict[int, float], float]:
         """
-        Detects hand landmarks, applies temporal smoothing (EMA), and computes velocity.
+        Detects hand landmarks, applies EMA smoothing, and computes velocity.
+        Returns (landmarks, velocity_map, confidence_score).
         """
         cv2.flip(frame, 1, frame)  # in-place mirror
         rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
@@ -52,24 +56,24 @@ class HandTracker:
 
         landmarks = None
         velocity_map = {}
+        confidence = 0.0
 
         if result.hand_landmarks:
             h, w = frame.shape[:2]
             raw_landmarks = [(int(lm.x * w), int(lm.y * h)) for lm in result.hand_landmarks[0]]
             
-            # --- Temporal Smoothing (EMA) ---
-            if self.__smoothed_landmarks is None or len(self.__smoothed_landmarks) != len(raw_landmarks):
-                self.__smoothed_landmarks = raw_landmarks
+            # Extract confidence score (handedness score)
+            if result.handedness:
+                confidence = result.handedness[0][0].score
+
+            # ── EMA Smoothing ──
+            if self.smoothed_landmarks is None:
+                self.smoothed_landmarks = np.array(raw_landmarks, dtype=np.float32)
             else:
-                self.__smoothed_landmarks = [
-                    (
-                        int(self.__alpha * curr[0] + (1 - self.__alpha) * prev[0]),
-                        int(self.__alpha * curr[1] + (1 - self.__alpha) * prev[1])
-                    )
-                    for curr, prev in zip(raw_landmarks, self.__smoothed_landmarks)
-                ]
+                current_np = np.array(raw_landmarks, dtype=np.float32)
+                self.smoothed_landmarks = self.alpha * current_np + (1 - self.alpha) * self.smoothed_landmarks
             
-            landmarks = self.__smoothed_landmarks
+            landmarks = [(int(l[0]), int(l[1])) for l in self.smoothed_landmarks]
             
             # Compute velocities
             if self.__prev_landmarks and len(self.__prev_landmarks) == len(landmarks):
@@ -81,7 +85,7 @@ class HandTracker:
             
             self.__prev_landmarks = landmarks
         else:
+            self.smoothed_landmarks = None
             self.__prev_landmarks = None
-            self.__smoothed_landmarks = None
 
-        return landmarks, velocity_map
+        return landmarks, velocity_map, confidence
