@@ -2,141 +2,135 @@ import cv2
 import time
 import sys
 import psutil
+import base64
 from collections import deque
+from PyQt6.QtCore import QThread, pyqtSignal, Qt
+from PyQt6.QtWidgets import QApplication
 
 import config
 from hand_tracker import HandTracker
 from volume_controller import VolumeController
 from gesture_mapper import GestureMapper
-from trail_engine import TrailEngine
-from hud.animator import GestureAnimator
-from hud.components import (
-    draw_volume_panel, 
-    draw_gesture_badge, 
-    draw_hand_skeleton, 
-    draw_metrics_bar
-)
 from window_manager import WindowManager
 from media_command_executor import MediaCommandExecutor
+from ui.main_window import GestureControlPro
 
-class App:
+class GestureWorker(QThread):
     """
-    Main Orchestrator for the Spectacular Gesture Media Controller.
-    Implements a state-driven, Z-layered rendering pipeline.
+    Kinetic Pro v2.0 Background Engine.
+    Handles high-speed vision processing and pipes data to the Nebula UI.
     """
+    frame_ready = pyqtSignal(str) # Base64
+    stats_ready = pyqtSignal(dict)
+    gesture_fired = pyqtSignal(str, str) # Name, App
 
     def __init__(self):
-        # 1. Initialize Engines
+        super().__init__()
+        self._running = True
+        
+        # Core Engines
         self.hand_tracker      = HandTracker()
         self.volume_controller = VolumeController()
         self.gesture_mapper    = GestureMapper()
         self.window_manager    = WindowManager()
         self.media_executor    = MediaCommandExecutor()
         
-        # 2. Initialize HUD Systems
-        self.trail_engine      = TrailEngine()
-        self.animator          = GestureAnimator()
-        
-        # 3. Hardware / Video
-        self.__cap = cv2.VideoCapture(0)
-        self.__cap.set(cv2.CAP_PROP_FRAME_WIDTH,  640)
-        self.__cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
-        
-        self.__running = False
+        # Perf buffers
         self.__fps_buffer = deque(maxlen=20)
-        self.__last_metrics_check = 0
+        self.__last_stat_emit = 0
+        self.__stat_throttle = 1.0 / 30.0 # 30 FPS stats
+        
+        # Cached states
         self.__current_cpu = 0
         self.__current_app = "None"
+        self.__last_app_check = 0
 
-    def __process_media_event(self, event, app_name):
-        """Map logical events to media commands and trigger UI animations."""
-        if not event: return
+    def run(self):
+        cap = cv2.VideoCapture(0)
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
         
-        self.animator.trigger(event.replace("_", " "), app_name)
-        
-        # Execute actual OS command
-        if app_name: time.sleep(0.1) # Small focus delay
-        
-        if event == "SWIPE_RIGHT":
-            self.media_executor.execute_next_track(app_name)
-        elif event == "SWIPE_LEFT":
-            self.media_executor.execute_prev_track(app_name)
-        # Expansion for other events can go here
-
-    def run(self) -> None:
-        """The core Z-Layer Rendering Pipeline."""
-        self.__running = True
         last_vol = self.volume_controller.get_volume()
-        
-        print("🚀 Spectacular Gesture Controller is LIVE.")
-        print("Press 'q' to exit.")
 
-        while self.__running:
+        while self._running:
             t_start = time.perf_counter()
-
-            # [0] Raw Webcam frame
-            success, frame = self.__cap.read()
+            success, frame = cap.read()
             if not success: continue
 
-            # [CV Processing]
+            # 1. Vision Pipeline
             landmarks, velocity_map = self.hand_tracker.find_landmarks(frame)
             current_vol, media_event = self.gesture_mapper.process(landmarks)
             
-            # Application Focus Detection (sampled every 2 seconds for performance)
+            # 2. Performance Sampling
             now = time.time()
-            if now - self.__last_metrics_check > 2.0:
-                self.__current_app = self.window_manager.focus_media_application() or "Unknown"
+            if now - self.__last_app_check > 3.0:
+                self.__current_app = self.window_manager.find_active_media_app() or "System"
                 self.__current_cpu = psutil.cpu_percent()
-                self.__last_metrics_check = now
+                self.__last_app_check = now
 
-            # Sync with System Volume
+            # 3. Media Commands
             if abs(current_vol - last_vol) > 0.005:
                 self.volume_controller.set_volume(current_vol)
                 last_vol = current_vol
 
-            # Handle Events
             if media_event:
-                self.__process_media_event(media_event, self.__current_app)
+                self.gesture_fired.emit(media_event.replace("_", " "), self.__current_app)
+                # Execute Commands
+                if   media_event == "SWIPE_RIGHT": self.media_executor.execute_next_track(self.__current_app)
+                elif media_event == "SWIPE_LEFT":  self.media_executor.execute_prev_track(self.__current_app)
+                elif media_event == "TOGGLE_PLAY": self.media_executor.execute_play_pause(self.__current_app)
+                elif media_event == "TOGGLE_MUTE": self.media_executor.execute_mute()
 
-            # [1] Motion Trails
-            self.trail_engine.update(landmarks)
-            self.trail_engine.draw(frame)
+            # 4. Feed Preparation (OvenCV -> Base64)
+            # Optional: Draw minimal skeleton on frame for 'zero-latency' visual feedback
+            # Using pure web-based SVG might be slightly slower, so we'll do a hybrid.
+            _, buffer = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
+            b64_frame = base64.b64encode(buffer).decode('utf-8')
+            self.frame_ready.emit(b64_frame)
 
-            # [2] Hand Skeleton
-            if landmarks:
-                draw_hand_skeleton(frame, landmarks, velocity_map)
+            # 5. Stats Throttling
+            if now - self.__last_stat_emit > self.__stat_throttle:
+                latency = (time.perf_counter() - t_start) * 1000
+                self.__fps_buffer.append(1.0 / (time.perf_counter() - t_start) if time.perf_counter() != t_start else 30)
+                avg_fps = sum(self.__fps_buffer) / len(self.__fps_buffer)
+                
+                self.stats_ready.emit({
+                    'fps': avg_fps,
+                    'lat': latency,
+                    'cpu': self.__current_cpu,
+                    'gesture': media_event or "NONE",
+                    'app': self.__current_app,
+                    'title': "Gesture Active" if landmarks else "Watching...",
+                    'volume': current_vol
+                })
+                self.__last_stat_emit = now
 
-            # [3] Glass panels (Volume & Metrics)
-            draw_volume_panel(frame, current_vol, is_locked=False)
-            
-            # [4] Gauge + text
-            # (Handled inside draw_volume_panel in this architecture)
-            
-            # [Metrics]
-            latency = (time.perf_counter() - t_start) * 1000
-            self.__fps_buffer.append(1.0 / (time.perf_counter() - t_start) if time.perf_counter() != t_start else 30)
-            avg_fps = sum(self.__fps_buffer) / len(self.__fps_buffer)
-            draw_metrics_bar(frame, avg_fps, latency, self.__current_cpu)
+        cap.release()
 
-            # [5] Gesture Popup (Top layer)
-            if self.animator.is_active:
-                self.animator.tick()
-                draw_gesture_badge(frame, self.animator.gesture_name, 
-                                   self.animator.app_name, 
-                                   self.animator.alpha, 
-                                   self.animator.scale)
+    def stop(self):
+        self._running = False
+        self.wait()
 
-            cv2.imshow("Spectacular Gesture Controller", frame)
-            if cv2.waitKey(1) & 0xFF == ord('q'):
-                break
-
-        self.shutdown()
-
-    def shutdown(self) -> None:
-        self.__running = False
-        self.__cap.release()
-        cv2.destroyAllWindows()
+def main():
+    app = QApplication(sys.argv)
+    
+    # 1. Create Main Window (WebEngine Host)
+    window = GestureControlPro()
+    
+    # 2. Setup Worker
+    worker = GestureWorker()
+    
+    # 3. Connect signals via window's bridge methods
+    worker.frame_ready.connect(window.update_camera_frame)
+    worker.stats_ready.connect(window.update_ui_from_worker)
+    worker.gesture_fired.connect(window.trigger_gesture_feedback)
+    
+    window.show()
+    worker.start()
+    
+    ret = app.exec()
+    worker.stop()
+    sys.exit(ret)
 
 if __name__ == "__main__":
-    app = App()
-    app.run()
+    main()

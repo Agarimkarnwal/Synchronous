@@ -16,9 +16,8 @@ class HandTracker:
         (5,9),(9,13),(13,17),           # palm
     ]
 
-    def __init__(self, max_hands: int = 1, detection_confidence: float = 0.75, tracking_confidence: float = 0.75):
-        """Initializes the MediaPipe HandLandmarker task."""
-        # Locate model file relative to this script
+    def __init__(self, max_hands: int = 1, detection_confidence: float = 0.85, tracking_confidence: float = 0.85):
+        """Initializes the MediaPipe HandLandmarker task with production-grade confidence gates."""
         model_path = os.path.join(os.path.dirname(__file__), "hand_landmarker.task")
 
         BaseOptions = mp.tasks.BaseOptions
@@ -37,17 +36,18 @@ class HandTracker:
         self.__mp_hands = HandLandmarker.create_from_options(options)
         self.__timestamp_ms = 0
         self.__prev_landmarks = None
+        self.__smoothed_landmarks = None
+        self.__alpha = 0.65 # EMA Smoothing factor (Balancing jitter vs lag)
 
     def find_landmarks(self, frame: np.ndarray) -> tuple[list[tuple[int, int]] | None, dict[int, float]]:
         """
-        Detects hand landmarks and computes velocity (normalized pixels-per-frame).
-        Returns (landmarks, velocity_map).
+        Detects hand landmarks, applies temporal smoothing (EMA), and computes velocity.
         """
         cv2.flip(frame, 1, frame)  # in-place mirror
         rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_frame)
 
-        self.__timestamp_ms += 33  # ~30 FPS synthetic timestamp
+        self.__timestamp_ms += 33
         result = self.__mp_hands.detect_for_video(mp_image, self.__timestamp_ms)
 
         landmarks = None
@@ -55,21 +55,33 @@ class HandTracker:
 
         if result.hand_landmarks:
             h, w = frame.shape[:2]
-            landmarks = [(int(lm.x * w), int(lm.y * h)) for lm in result.hand_landmarks[0]]
+            raw_landmarks = [(int(lm.x * w), int(lm.y * h)) for lm in result.hand_landmarks[0]]
             
-            # Compute velocities if we have previous context
+            # --- Temporal Smoothing (EMA) ---
+            if self.__smoothed_landmarks is None or len(self.__smoothed_landmarks) != len(raw_landmarks):
+                self.__smoothed_landmarks = raw_landmarks
+            else:
+                self.__smoothed_landmarks = [
+                    (
+                        int(self.__alpha * curr[0] + (1 - self.__alpha) * prev[0]),
+                        int(self.__alpha * curr[1] + (1 - self.__alpha) * prev[1])
+                    )
+                    for curr, prev in zip(raw_landmarks, self.__smoothed_landmarks)
+                ]
+            
+            landmarks = self.__smoothed_landmarks
+            
+            # Compute velocities
             if self.__prev_landmarks and len(self.__prev_landmarks) == len(landmarks):
                 for i in range(len(landmarks)):
                     p1 = np.array(self.__prev_landmarks[i])
                     p2 = np.array(landmarks[i])
-                    # Euclidean distance in pixels
                     dist = np.linalg.norm(p2 - p1)
-                    # Normalize velocity: 0.0 (still) to 1.0 (very fast, ~50+ pixels/frame)
-                    # 50 pixels is a decent threshold for 'maximum glow'
                     velocity_map[i] = min(1.0, dist / 50.0)
             
             self.__prev_landmarks = landmarks
         else:
             self.__prev_landmarks = None
+            self.__smoothed_landmarks = None
 
         return landmarks, velocity_map

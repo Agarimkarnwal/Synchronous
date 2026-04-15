@@ -12,24 +12,35 @@ class WindowManager:
             import pygetwindow as gw
             self.gw = gw
 
-    def focus_window(self, window_name: str) -> bool:
-        """Finds a matching window by partial title and brings it to the foreground."""
+    def get_window(self, window_name: str):
+        """Finds a matching window by partial title without focusing it."""
         if self.platform == 'win32':
             windows = self.gw.getWindowsWithTitle(window_name)
-            if windows:
-                # Find the largest window or first visible one
-                for win in windows:
-                    if win.visible and win.width > 0:
-                        try:
-                            if win.isMinimized:
-                                win.restore()
-                            win.activate()
-                            return True
-                        except Exception as e:
-                            logger.error(f"Failed to activate window {window_name}: {e}")
-                            
-        # Extensibility for macOS/Linux can be added here
+            for win in windows:
+                if win.visible and win.width > 0:
+                    return win
+        return None
+
+    def focus_window(self, window_name: str) -> bool:
+        """Finds a matching window by partial title and brings it to the foreground."""
+        win = self.get_window(window_name)
+        if win:
+            try:
+                if win.isMinimized:
+                    win.restore()
+                win.activate()
+                return True
+            except Exception as e:
+                logger.error(f"Failed to activate window {window_name}: {e}")
         return False
+
+    def find_active_media_app(self) -> str:
+        """Checks for known media applications without stealing focus."""
+        targets = [("Spotify", "Spotify"), ("YouTube", "YouTube"), ("Chrome", "Google Chrome")]
+        for app_name, partial_title in targets:
+            if self.get_window(partial_title):
+                return app_name
+        return ""
 
     def focus_media_application(self) -> str:
         """
